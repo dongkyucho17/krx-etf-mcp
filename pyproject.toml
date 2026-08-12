@@ -1,0 +1,39 @@
+[project]
+name = "krx-etf-mcp"
+version = "0.1.0"
+description = "MCP server for Korean (KRX) ETF quotes, search and period-return rankings, sourced from Korea's public data portal (data.go.kr)."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+keywords = ["mcp", "etf", "krx", "korea", "stock", "finance", "data.go.kr"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Office/Business :: Financial :: Investment",
+]
+dependencies = [
+    "mcp[cli]>=1.2.0",
+    "httpx>=0.27",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+krx-etf-mcp = "krx_etf_mcp.__main__:main"
+
+[project.urls]
+Homepage = "https://github.com/OWNER/krx-etf-mcp"
+Issues = "https://github.com/OWNER/krx-etf-mcp/issues"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/krx_etf_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
