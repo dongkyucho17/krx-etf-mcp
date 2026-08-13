@@ -3,8 +3,9 @@
 **Find Korean ETFs by what they actually are — and rank them by what they actually did.**
 
 An [MCP](https://modelcontextprotocol.io) server that puts the Korean ETF market (about 1,160
-listings) in front of an AI assistant: search by category, pull quotes and history, and rank by
-return over any period.
+listings) in front of an AI assistant. **Lookup comes first** — find a fund by name, issuer,
+underlying index or category, and read its full detail including the NAV premium. Then rank,
+compare, and chart.
 
 🇰🇷 [한국어 README](README.ko.md)
 
@@ -19,6 +20,7 @@ return over any period.
 
 ## Table of contents
 
+- [What it's for](#what-its-for)
 - [The problem this solves](#the-problem-this-solves)
 - [What the raw API gives you](#what-the-raw-api-gives-you)
 - [Install](#install)
@@ -33,9 +35,21 @@ return over any period.
 
 ---
 
+## What it's for
+
+In priority order:
+
+1. **Finding an ETF.** By name, by issuer, by underlying index, by category — and reading its
+   full detail once found. This is the daily use.
+2. **Ranking.** Which of these did best over a period.
+3. **Detail and comparison.** Full quote fields, price history, head-to-head.
+
+The sections below are ordered the same way.
+
 ## The problem this solves
 
-This project started with one question:
+The lookup problem and the ranking problem have the same root cause, so it's worth seeing it
+through the question that started this project:
 
 > *"Of the bond-mixed ETFs, which ten rose the most over the last three months?"*
 
@@ -71,6 +85,9 @@ alongside the ranking so that fact is visible rather than buried.
 | "The whole ETF universe" | ~1,160 rows across paged requests | Pages and caches per day, in process |
 | "Was anything skipped?" | Silence | Returns an `excluded` list with a reason for every omission |
 | "Is this total return?" | Nothing | Says `price return only` on every return-bearing response |
+| "How far is it from NAV?" | Ships `clpr` and `nav`, leaves you the division | `nav_premium_pct` on every record |
+| "Who issues it?" | Nothing — it's in the name, unparsed | `issuer` field and filter |
+| "What else tracks this index?" | Nothing | `find_similar_etf` groups by underlying index |
 
 ## Install
 
@@ -130,16 +147,32 @@ a lag count.
 
 ## Tools
 
+Eleven tools, grouped by what you're doing.
+
+**Finding an ETF** — the primary use
+
+| Tool | Purpose |
+|---|---|
+| `search_etf` | Find ETFs by name, issuer, index and/or classification. Sortable |
+| `get_etf_quote` | Full detail for one ETF, by code, ISIN **or name** |
+| `find_similar_etf` | Every ETF tracking the same underlying index |
+| `list_indices` | Which underlying indices exist, and how many ETFs track each |
+| `list_filters` | The accepted filter and sort values |
+| `explain_classification` | Which keywords drove a classification verdict |
+
+**Performance**
+
+| Tool | Purpose |
+|---|---|
+| `rank_etf_return` | Rank by price return over a period, within a filter |
+| `compare_etf` | Compare specific tickers over one shared period |
+| `get_etf_history` | Daily closing-price series for one ticker |
+
+**Housekeeping**
+
 | Tool | Purpose |
 |---|---|
 | `latest_trading_day` | Resolve the newest date that actually has data |
-| `search_etf` | Find ETFs by name fragment and/or classification, with the latest quote |
-| `get_etf_quote` | Full one-day quote for one ticker |
-| `get_etf_history` | Daily closing-price series for one ticker |
-| `rank_etf_return` | Rank ETFs by price return over a period, within a filter |
-| `compare_etf` | Compare specific tickers over one shared period |
-| `list_filters` | List the accepted `asset_class` / `region` / `strategy` values |
-| `explain_classification` | Show which keywords drove a classification verdict |
 | `server_info` | Version, data source, and limitations |
 
 Every tool returns `{"ok": true, ...}` or `{"ok": false, "error": ..., "message": ...}`. Nothing
@@ -148,7 +181,126 @@ than a dead tool.
 
 ## Usage examples
 
-All output below is real, captured from live responses on 2026-08-11.
+All output below is real, captured from live responses.
+
+### Look up one ETF by name
+
+You rarely know the six-digit code. `get_etf_quote` takes a code, an ISIN or a name.
+
+```python
+get_etf_quote(code_or_name="KODEX 200")
+```
+
+```jsonc
+{
+  "ok": true,
+  "base_date": "20260812",
+  "quote": {
+    "code": "069500", "isin": "KR7069500007", "name": "KODEX 200", "issuer": "KODEX",
+    "close": 103250.0, "change": 1000.0, "change_pct": 1.02,
+    "open": 97570.0, "high": 100350.0, "low": 96650.0,       // OHLC
+    "volume": 15084783.0, "trade_value": 1391450049502.0,
+    "market_cap": 24119200000000.0,
+    "nav": 103464.35, "nav_premium_pct": -0.207,             // ← computed here, not in the feed
+    "net_asset_total": 23178762287104.0, "listed_shares": 231850000.0,
+    "index_name": "코스피 200", "index_close": 987.4,
+    "asset_class": "주식", "region": "국내", "strategies": []
+  }
+}
+```
+
+A partial name that matches several products returns candidates instead of guessing:
+
+```python
+get_etf_quote(code_or_name="반도체")
+```
+
+```jsonc
+{
+  "ok": true, "quote": null, "ambiguous": true,
+  "message": "59 ETFs match '반도체'. Pick one by code.",
+  "candidates": [
+    { "code": "396500", "name": "TIGER 반도체TOP10" },
+    { "code": "091160", "name": "KODEX 반도체" }
+  ]
+}
+```
+
+### Browse one issuer's line-up, sorted how you want
+
+```python
+search_etf(issuer="TIGER", sort_by="volume", limit=5)
+```
+
+```
+TIGER — 230 listings, sorted volume desc
+  252710  TIGER 200선물인버스2X          134,043,548
+  0195S0  TIGER SK하이닉스단일종목레버리지     26,619,021
+  360750  TIGER 미국S&P500              23,437,266
+```
+
+Former brand names resolve too — `issuer="KBSTAR"` returns the 143 RISE listings, and
+`ARIRANG` / `KINDEX` / `KOSEF` behave the same way. Sort on `market_cap`, `volume`,
+`trade_value`, `close`, `change_pct`, `nav_premium_pct`, `name` or `code`, ascending or
+descending.
+
+### "Which KOSPI 200 ETF should I hold?"
+
+25 ETFs track 코스피 200. `find_similar_etf` puts them side by side on the three things that
+separate them: size, liquidity, and how far the price sits from NAV.
+
+```python
+find_similar_etf(code_or_name="KODEX 200", sort_by="market_cap")
+```
+
+```
+reference: KODEX 200   index: 코스피 200   peers: 25
+
+  name              market cap (억)      volume    nav premium %
+  KODEX 200                 241,192  15,084,783          -0.207
+  TIGER 200                  99,632   9,257,408          -0.203
+  KODEX 레버리지               58,676  20,595,774          -0.612
+  RISE 200                   44,367     802,169          -0.205
+  ACE 200                    18,277     235,324          -0.132
+  PLUS 200                   14,559     288,751          -0.279
+```
+
+Note that leveraged products appear here — they genuinely track the same index. Their
+`strategies` field says so, and `search_etf(index_name="코스피 200")` plus a filter narrows it.
+
+### Map the market by underlying index
+
+```python
+list_indices(min_etf_count=10)
+```
+
+```
+  25  코스피 200            largest: KODEX 200
+  24  S&P 500             largest: TIGER 미국S&P500
+  16  NASDAQ 100          largest: TIGER 미국나스닥100
+  16  코스피 200 선물지수      largest: KODEX 인버스
+  13  코스피                largest: KODEX 코스피
+  12  코스닥 150            largest: KODEX 코스닥150
+  11  코리아 밸류업 지수       largest: RISE 코리아밸류업
+  11  미국달러선물지수         largest: KODEX 미국달러선물인버스2X
+```
+
+Use the exact strings from here with `search_etf(index_name=...)`.
+
+### Find the widest NAV premiums and discounts
+
+```python
+search_etf(min_volume=10000, sort_by="nav_premium_pct", limit=3)
+search_etf(min_volume=10000, sort_by="nav_premium_pct", ascending=True, limit=3)
+```
+
+```
+  +7.785%  RISE 코리아밸류업위클리고정커버드콜
+  +6.991%  RISE 미국AI클라우드인프라
+  ...
+  -2.987%  TIGER 차이나항셍테크레버리지(합성 H)
+  -2.841%  KODEX 차이나H레버리지(H)
+```
 
 ### Rank a category by return
 
@@ -247,6 +399,8 @@ search_etf(strategy="커버드콜", region="미국", limit=3)
       "market_cap": 2357475000000.0,
       "nav": 10936.12,
       "index_name": "NASDAQ 100 Daily Covered Call Target Premium 15% 지수(TR)",
+      "issuer": "TIGER",
+      "nav_premium_pct": 0.264,
       "asset_class": "주식",
       "region": "미국",
       "strategies": ["커버드콜", "데일리"],
@@ -257,9 +411,14 @@ search_etf(strategy="커버드콜", region="미국", limit=3)
 }
 ```
 
-Results are sorted by market cap, so the liquid names come first. Combine filters freely —
-`search_etf(asset_class="채권혼합", region="미국")`, `search_etf(strategy="레버리지")`,
-`search_etf(query="반도체", min_market_cap=1e11)`.
+Results default to market-cap order, so the liquid names come first. Filters combine freely:
+
+```python
+search_etf(asset_class="채권혼합", region="미국")
+search_etf(strategy="레버리지", issuer="KODEX")
+search_etf(query="반도체", min_market_cap=1e11, sort_by="change_pct")
+search_etf(index_name="S&P 500", sort_by="nav_premium_pct", ascending=True)
+```
 
 ### Price history for one ETF
 
@@ -332,9 +491,18 @@ out why — and it makes a good bug report.
 
 ### Prompts that work well
 
+Lookup:
+
+- "What is KODEX 200 trading at, and how far is it from NAV?"
+- "Show me every TIGER ETF with US exposure, biggest first."
+- "Which ETFs track the S&P 500? Sort them by how tightly they hold NAV."
+- "I want a KOSPI 200 ETF. Which one is largest and most liquid?"
+- "What indices have the most ETFs competing on them?"
+
+Performance:
+
 - "Which US-underlying bond-mixed ETFs beat their domestic equivalents over 6 months?"
 - "Find covered-call ETFs with more than 100 billion KRW in market cap, ranked by 3-month return."
-- "Compare every KOSPI 200 tracker and tell me which has the tightest NAV spread."
 - "What were the worst-performing leveraged ETFs last month, and how many were excluded?"
 
 ## Classification: how it works and when it lies
@@ -353,6 +521,14 @@ heuristic, and it will be wrong sometimes.
 | `asset_class` | 채권혼합, 채권, 멀티에셋, 부동산, 원자재, 통화, 주식 | First match wins; 주식 is the default |
 | `region` | 미국, 중국, 일본, 인도, 베트남, 유럽, 신흥국, 글로벌, 국내 | First match wins; 국내 is the default |
 | `strategy` | 커버드콜, 레버리지, 인버스, 액티브, 배당, 환헤지, 위클리, 데일리, 월배당, TR | Additive — an ETF can carry several |
+| `issuer` | KODEX, TIGER, RISE, ACE, PLUS, SOL, KIWOOM, HANARO, 1Q, KoAct, TIME, WON, … | **Not** a heuristic — see below |
+
+`issuer` is the one classification that never guesses. Every listed Korean ETF leads with its
+brand, so the first token identifies it exactly, for all 1,163 current listings. It is
+deliberately not mapped to a management-company name: the brand is what the data contains, and a
+hard-coded company table would rot every time a line is renamed or sold. Renames are handled the
+other way round — a query for a *former* brand (`KBSTAR`, `ARIRANG`, `KINDEX`, `KOSEF`, `히어로즈`)
+resolves to the current one, so older write-ups still work as search terms.
 
 **Order matters, deliberately.** `채권혼합` (bond-mixed) is checked before `채권` (bond), because
 "채권혼합" *contains* "채권" — a naive rule set files every bond-mixed fund as a plain bond fund.

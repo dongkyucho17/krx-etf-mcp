@@ -11,16 +11,19 @@ except ImportError:  # mcp 1.x, where the same decorator API is called FastMCP
     from mcp.server.fastmcp import FastMCP as _Server
 
 from . import __version__, categories
-from .categories import classify
+from .categories import classify, issuer as issuer_of
 from .client import KrxEtfClient
 from .dates import fmt as _fmt
 from .dates import months_before, to_date as _to_date
 from .returns import (
     RETURN_DISCLAIMER,
+    SORT_FIELDS,
     compute_period_returns,
+    find_records,
     matches,
     normalise_row,
     slim,
+    sort_records,
 )
 
 mcp = _Server("krx-etf")
@@ -35,15 +38,19 @@ SOURCE = {
 }
 
 SEARCH_FIELDS = (
-    "code", "isin", "name", "base_date", "close", "change", "change_pct",
-    "volume", "market_cap", "nav", "index_name",
+    "code", "isin", "name", "issuer", "base_date", "close", "change", "change_pct",
+    "volume", "trade_value", "market_cap", "nav", "nav_premium_pct", "index_name",
     "asset_class", "region", "strategies",
     "region_inferred", "asset_class_inferred",
 )
 RANK_FIELDS = (
-    "code", "name", "start_close", "end_close", "return_pct",
-    "market_cap", "volume", "nav", "index_name",
+    "code", "name", "issuer", "start_close", "end_close", "return_pct",
+    "market_cap", "volume", "nav", "nav_premium_pct", "index_name",
     "asset_class", "region", "strategies",
+)
+PEER_FIELDS = (
+    "code", "name", "issuer", "close", "change_pct", "volume", "trade_value",
+    "market_cap", "nav", "nav_premium_pct", "strategies",
 )
 
 
@@ -90,29 +97,47 @@ async def search_etf(
     asset_class: str | None = None,
     region: str | None = None,
     strategy: str | None = None,
+    issuer: str | None = None,
+    index_name: str | None = None,
     exclude: str | None = None,
     min_market_cap: float | None = None,
     min_volume: float | None = None,
+    sort_by: str = "market_cap",
+    ascending: bool = False,
     base_date: str | None = None,
     limit: int = 50,
 ) -> dict[str, Any]:
-    """Find ETFs by name fragment and/or classification, with the latest quote.
+    """Find ETFs by name fragment, issuer, index and/or classification.
 
-    Filters combine with AND. Classification is derived from the product name
-    (see `list_filters`) because the upstream feed has no category field.
+    The main lookup tool. Filters combine with AND. Classification is derived
+    from the product name (see `list_filters`) because the upstream feed has
+    no category field.
 
     Args:
         query: Substring of the ETF name, or an exact 6-digit ticker.
         asset_class: e.g. 채권혼합, 채권, 주식, 원자재, 부동산, 통화, 멀티에셋.
         region: e.g. 국내, 미국, 중국, 일본, 인도, 유럽, 신흥국, 글로벌.
         strategy: e.g. 커버드콜, 레버리지, 인버스, 액티브, 배당, 환헤지, TR.
+        issuer: Brand prefix, e.g. KODEX, TIGER, RISE, ACE, PLUS, SOL.
+            Former brand names (KBSTAR, ARIRANG, KINDEX, KOSEF) resolve too.
+        index_name: Exact underlying index, e.g. "코스피 200". Use
+            `list_indices` to see what exists.
         exclude: Drop results whose name contains this substring.
         min_market_cap: Minimum market cap in KRW.
         min_volume: Minimum share volume on the base date.
+        sort_by: market_cap (default), volume, trade_value, close, change_pct,
+            nav_premium_pct, name, or code.
+        ascending: Sort ascending instead of descending.
         base_date: YYYYMMDD; resolved backwards to a day with data.
-        limit: Max rows to return, ranked by market cap.
+        limit: Max rows to return.
     """
     try:
+        if sort_by not in SORT_FIELDS:
+            return {
+                "ok": False,
+                "error": "InvalidArgument",
+                "message": f"sort_by must be one of: {', '.join(SORT_FIELDS)}",
+            }
         client = get_client()
         resolved = await client.resolve_trading_day(base_date)
         rows = await client.fetch_day(resolved)
@@ -126,18 +151,21 @@ async def search_etf(
                 asset_class=asset_class,
                 region=region,
                 strategy=strategy,
+                issuer_name=issuer,
+                index_name=index_name,
                 exclude=exclude,
                 min_market_cap=min_market_cap,
                 min_volume=min_volume,
             )
         ]
-        hits.sort(key=lambda r: r.get("market_cap") or 0, reverse=True)
+        hits = sort_records(hits, sort_by=sort_by, descending=not ascending)
         return {
             "ok": True,
             "base_date": resolved,
             "universe_size": len(records),
             "match_count": len(hits),
             "returned": min(len(hits), limit),
+            "sorted_by": f"{sort_by} {'asc' if ascending else 'desc'}",
             "results": [slim(r, SEARCH_FIELDS) for r in hits[:limit]],
             "classification_note": (
                 "asset_class/region/strategies are inferred from the product name, "
@@ -151,25 +179,165 @@ async def search_etf(
 
 
 @mcp.tool()
-async def get_etf_quote(code: str, base_date: str | None = None) -> dict[str, Any]:
-    """Full one-day quote for a single ETF ticker.
+async def get_etf_quote(code_or_name: str, base_date: str | None = None) -> dict[str, Any]:
+    """Full one-day detail for a single ETF, looked up by code, ISIN or name.
+
+    Returns every field the feed carries -- OHLC, volume, trade value, market
+    cap, NAV, net assets, listed shares, underlying index and its close --
+    plus the NAV premium/discount, which the feed does not compute.
+
+    If a partial name matches several products, no quote is returned; instead
+    `candidates` lists the matches so you can pick one.
 
     Args:
-        code: 6-digit short code, e.g. "069500".
+        code_or_name: "069500", "KR7069500007", "KODEX 200", or "반도체".
         base_date: YYYYMMDD; resolved backwards to a day with data.
     """
     try:
         client = get_client()
         resolved = await client.resolve_trading_day(base_date)
-        rows = await client.fetch_day(resolved)
-        for row in rows:
-            if str(row.get("srtnCd", "")).strip() == code.strip():
-                return {"ok": True, "base_date": resolved, "quote": normalise_row(row), "source": SOURCE}
+        records = [normalise_row(row) for row in await client.fetch_day(resolved)]
+        exact, candidates = find_records(records, code_or_name)
+
+        if exact is not None:
+            return {"ok": True, "base_date": resolved, "quote": exact, "source": SOURCE}
+        if candidates:
+            return {
+                "ok": True,
+                "base_date": resolved,
+                "quote": None,
+                "ambiguous": True,
+                "message": f"{len(candidates)} ETFs match {code_or_name!r}. Pick one by code.",
+                "candidates": [slim(r, ("code", "name", "issuer", "close", "market_cap"))
+                               for r in candidates[:20]],
+                "source": SOURCE,
+            }
         return {
             "ok": False,
             "error": "NotFound",
-            "message": f"No ETF with code {code} on {resolved}.",
+            "message": f"No ETF matching {code_or_name!r} on {resolved}.",
             "base_date": resolved,
+        }
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
+@mcp.tool()
+async def find_similar_etf(
+    code_or_name: str,
+    sort_by: str = "market_cap",
+    base_date: str | None = None,
+    limit: int = 30,
+) -> dict[str, Any]:
+    """List every ETF tracking the same underlying index as the given one.
+
+    Answers "which of these should I hold?" -- 25 ETFs track 코스피 200 and 24
+    track S&P 500, and picking between them comes down to size, liquidity and
+    NAV premium, which are all returned side by side here.
+
+    Args:
+        code_or_name: The reference ETF: code, ISIN or name.
+        sort_by: market_cap (default), volume, trade_value, close, change_pct,
+            nav_premium_pct, name, or code.
+        base_date: YYYYMMDD; resolved backwards to a day with data.
+        limit: Max peers to return.
+    """
+    try:
+        if sort_by not in SORT_FIELDS:
+            return {
+                "ok": False,
+                "error": "InvalidArgument",
+                "message": f"sort_by must be one of: {', '.join(SORT_FIELDS)}",
+            }
+        client = get_client()
+        resolved = await client.resolve_trading_day(base_date)
+        records = [normalise_row(row) for row in await client.fetch_day(resolved)]
+        reference, candidates = find_records(records, code_or_name)
+        if reference is None:
+            return {
+                "ok": False,
+                "error": "Ambiguous" if candidates else "NotFound",
+                "message": f"{code_or_name!r} matched {len(candidates)} ETFs; specify one.",
+                "candidates": [slim(r, ("code", "name")) for r in candidates[:20]],
+            }
+
+        index_name = reference.get("index_name")
+        if not index_name:
+            return {
+                "ok": False,
+                "error": "NoIndex",
+                "message": f"{reference['name']} reports no underlying index, so peers "
+                           "cannot be grouped.",
+            }
+
+        peers = sort_records(
+            [r for r in records if r.get("index_name") == index_name],
+            sort_by=sort_by,
+        )
+        return {
+            "ok": True,
+            "base_date": resolved,
+            "reference": slim(reference, ("code", "name", "issuer", "index_name")),
+            "index_name": index_name,
+            "peer_count": len(peers),
+            "returned": min(len(peers), limit),
+            "sorted_by": sort_by,
+            "peers": [slim(r, PEER_FIELDS) for r in peers[:limit]],
+            "note": "Grouped on an exact index-name match. Funds tracking the same market "
+                    "via a differently named index (e.g. a futures index) are not included.",
+            "source": SOURCE,
+        }
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
+@mcp.tool()
+async def list_indices(
+    query: str = "",
+    min_etf_count: int = 1,
+    base_date: str | None = None,
+    limit: int = 40,
+) -> dict[str, Any]:
+    """List underlying indices and how many ETFs track each.
+
+    A map of the market: use it to find the exact `index_name` string that
+    `search_etf` and `find_similar_etf` expect.
+
+    Args:
+        query: Substring filter on the index name, e.g. "코스피".
+        min_etf_count: Only indices tracked by at least this many ETFs.
+        base_date: YYYYMMDD; resolved backwards to a day with data.
+        limit: Max indices to return, most-tracked first.
+    """
+    try:
+        client = get_client()
+        resolved = await client.resolve_trading_day(base_date)
+        records = [normalise_row(row) for row in await client.fetch_day(resolved)]
+
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for record in records:
+            name = record.get("index_name")
+            if name and (not query or query.lower() in name.lower()):
+                groups.setdefault(name, []).append(record)
+
+        rows = [
+            {
+                "index_name": name,
+                "etf_count": len(members),
+                "total_market_cap": sum(m.get("market_cap") or 0 for m in members),
+                "largest": max(members, key=lambda m: m.get("market_cap") or 0)["name"],
+            }
+            for name, members in groups.items()
+            if len(members) >= min_etf_count
+        ]
+        rows.sort(key=lambda r: (-r["etf_count"], -r["total_market_cap"]))
+        return {
+            "ok": True,
+            "base_date": resolved,
+            "index_count": len(rows),
+            "returned": min(len(rows), limit),
+            "indices": rows[:limit],
+            "source": SOURCE,
         }
     except Exception as exc:  # noqa: BLE001
         return _error(exc)
@@ -233,6 +401,7 @@ async def rank_etf_return(
     asset_class: str | None = None,
     region: str | None = None,
     strategy: str | None = None,
+    issuer: str | None = None,
     exclude: str | None = None,
     min_market_cap: float | None = None,
     min_volume: float | None = None,
@@ -253,6 +422,7 @@ async def rank_etf_return(
         asset_class: Classification filter, e.g. 채권혼합.
         region: Classification filter, e.g. 미국.
         strategy: Classification filter, e.g. 커버드콜.
+        issuer: Brand prefix filter, e.g. KODEX, TIGER, RISE.
         exclude: Drop names containing this substring.
         min_market_cap: Minimum market cap in KRW, to skip illiquid tickers.
         min_volume: Minimum share volume on the end date.
@@ -281,6 +451,7 @@ async def rank_etf_return(
             asset_class=asset_class,
             region=region,
             strategy=strategy,
+            issuer_name=issuer,
             exclude=exclude,
             min_market_cap=min_market_cap,
             min_volume=min_volume,
@@ -292,12 +463,13 @@ async def rank_etf_return(
         # filters cannot apply here -- these rows have no usable price.
         name_filters = {
             k: v for k, v in filters.items()
-            if k in ("query", "asset_class", "region", "strategy", "exclude")
+            if k in ("query", "asset_class", "region", "strategy", "issuer_name", "exclude")
         }
         relevant_exclusions = [
             e
             for e in excluded
             if matches({"name": e["name"], "code": e["code"],
+                        "issuer": issuer_of(e["name"]),
                         **classify(e["name"]).as_dict()}, **name_filters)
         ]
 
@@ -383,15 +555,23 @@ async def compare_etf(
 
 @mcp.tool()
 def list_filters() -> dict[str, Any]:
-    """List the classification values accepted by the filter arguments."""
+    """List the values accepted by the filter and sort arguments."""
     return {
         "ok": True,
         "asset_class": list(categories.asset_classes()),
         "region": list(categories.regions()),
         "strategy": list(categories.strategies()),
+        "sort_by": list(SORT_FIELDS),
+        "issuer": (
+            "Any brand prefix present in the data — KODEX, TIGER, RISE, ACE, PLUS, SOL, "
+            "KIWOOM, HANARO, 1Q, KoAct, TIME, WON and others. Former names "
+            f"({', '.join(categories.ISSUER_ALIASES)}) resolve to their current brand."
+        ),
+        "index_name": "Use `list_indices` for the exact strings.",
         "note": (
-            "Derived from product names, not an official KRX taxonomy. "
-            "First matching rule wins for asset_class and region; strategies are additive."
+            "asset_class/region/strategy are derived from product names, not an official "
+            "KRX taxonomy. First matching rule wins for asset_class and region; "
+            "strategies are additive. issuer is the brand prefix and is always exact."
         ),
     }
 
@@ -419,6 +599,8 @@ def server_info() -> dict[str, Any]:
         "limitations": [
             RETURN_DISCLAIMER,
             "Asset class, region and strategy are inferred from product names.",
+            "Peer grouping uses an exact underlying-index name match.",
+            "No expense ratio, holdings, or distribution history — the feed carries none.",
             "ETF only. ETN and ELW are out of scope.",
             "Data is published with a lag; dates resolve backwards to the last day with rows.",
             "The upstream service is rate limited (30 TPS) and daily call quotas depend on your data.go.kr account tier.",

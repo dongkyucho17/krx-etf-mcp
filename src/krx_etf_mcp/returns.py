@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Sequence
 
-from .categories import classify
+from .categories import classify, issuer, resolve_issuer
 
 #: Stated on every return-bearing payload.
 RETURN_DISCLAIMER = (
@@ -35,14 +35,29 @@ def to_float(value: Any) -> float | None:
         return None
 
 
+def nav_premium(close: float | None, nav: float | None) -> float | None:
+    """Premium (+) or discount (-) of the market price against NAV, in percent.
+
+    A standard ETF selection metric that the upstream feed does not provide:
+    it ships `clpr` and `nav` separately and leaves the division to you.
+    """
+    if close is None or not nav:
+        return None
+    return round((close / nav - 1) * 100, 3)
+
+
 def normalise_row(row: dict[str, Any]) -> dict[str, Any]:
     """Turn one raw API row into a typed, classified record."""
     name = str(row.get("itmsNm", "")).strip()
     tags = classify(name)
+    close = to_float(row.get("clpr"))
+    nav = to_float(row.get("nav"))
     return {
         "code": str(row.get("srtnCd", "")).strip(),
         "isin": str(row.get("isinCd", "")).strip(),
         "name": name,
+        "issuer": issuer(name),
+        "nav_premium_pct": nav_premium(close, nav),
         "base_date": str(row.get("basDt", "")).strip(),
         "close": to_float(row.get("clpr")),
         "change": to_float(row.get("vs")),
@@ -69,6 +84,8 @@ def matches(
     asset_class: str | None = None,
     region: str | None = None,
     strategy: str | None = None,
+    issuer_name: str | None = None,
+    index_name: str | None = None,
     exclude: str | None = None,
     min_market_cap: float | None = None,
     min_volume: float | None = None,
@@ -78,6 +95,10 @@ def matches(
     if query and query.lower() not in name.lower() and query != record.get("code"):
         return False
     if exclude and exclude.lower() in name.lower():
+        return False
+    if issuer_name and record.get("issuer", "").upper() != resolve_issuer(issuer_name).upper():
+        return False
+    if index_name and (record.get("index_name") or "") != index_name:
         return False
     if asset_class and record.get("asset_class") != asset_class:
         return False
@@ -92,6 +113,65 @@ def matches(
     if min_volume is not None and (vol is None or vol < min_volume):
         return False
     return True
+
+
+#: Fields `search_etf` and friends can sort on.
+SORT_FIELDS = (
+    "market_cap", "volume", "trade_value", "close", "change_pct",
+    "nav_premium_pct", "name", "code",
+)
+
+
+def sort_records(
+    records: list[dict[str, Any]], sort_by: str = "market_cap", descending: bool = True
+) -> list[dict[str, Any]]:
+    """Sort records, always pushing missing values to the end.
+
+    A record with no market cap must not win an ascending sort by market cap;
+    absent is not the same as zero.
+    """
+    if sort_by not in SORT_FIELDS:
+        raise ValueError(f"sort_by must be one of {', '.join(SORT_FIELDS)}; got {sort_by!r}")
+    if sort_by in ("name", "code"):
+        return sorted(records, key=lambda r: str(r.get(sort_by) or ""), reverse=descending)
+
+    def key(record: dict[str, Any]) -> tuple[bool, float]:
+        value = record.get(sort_by)
+        if value is None:
+            return (True, 0.0)
+        return (False, -float(value) if descending else float(value))
+
+    return sorted(records, key=key)
+
+
+def find_records(
+    records: list[dict[str, Any]], needle: str
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """Resolve a ticker, ISIN or name to one record.
+
+    Returns ``(exact, candidates)``. People know ETFs by name far more often
+    than by their six-digit code, so all three are accepted, tried in order of
+    decreasing certainty. A partial name that hits several products yields no
+    exact match and a candidate list rather than an arbitrary pick.
+    """
+    needle = (needle or "").strip()
+    if not needle:
+        return None, []
+    lowered = needle.lower()
+
+    for field in ("code", "isin"):
+        for record in records:
+            if str(record.get(field, "")).lower() == lowered:
+                return record, [record]
+
+    exact_names = [r for r in records if r.get("name", "").lower() == lowered]
+    if len(exact_names) == 1:
+        return exact_names[0], exact_names
+
+    partial = [r for r in records if lowered in r.get("name", "").lower()]
+    if len(partial) == 1:
+        return partial[0], partial
+    return None, sort_records(partial)
 
 
 def compute_period_returns(

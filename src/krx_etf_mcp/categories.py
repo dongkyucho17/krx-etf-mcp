@@ -91,6 +91,37 @@ STRATEGY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
 # must not be swept up by it.
 _TR_PATTERN = re.compile(r"TR(?![A-Za-z])")
 
+# Former brand names, kept so a lookup for the old name still resolves.
+# Korean ETF brands have been renamed several times (KBSTAR -> RISE and
+# ARIRANG -> PLUS in 2024, KINDEX -> ACE in 2022, KOSEF/히어로즈 -> KIWOOM),
+# and older write-ups still use the old names.
+ISSUER_ALIASES: dict[str, str] = {
+    "KBSTAR": "RISE",
+    "ARIRANG": "PLUS",
+    "KINDEX": "ACE",
+    "KOSEF": "KIWOOM",
+    "히어로즈": "KIWOOM",
+}
+
+
+def issuer(name: str) -> str:
+    """The brand prefix of an ETF name, e.g. "KODEX 200" -> "KODEX".
+
+    Every listed Korean ETF leads with its brand, so the first whitespace
+    token identifies the issuer's product line for all 1,163 current listings.
+    Deliberately *not* mapped to a management company name: the brand is what
+    the data actually contains, and a hard-coded company table would rot every
+    time a line is renamed or sold.
+    """
+    parts = (name or "").strip().split()
+    return parts[0] if parts else ""
+
+
+def resolve_issuer(query: str) -> str:
+    """Normalise an issuer query, translating a former brand name."""
+    query = (query or "").strip()
+    return ISSUER_ALIASES.get(query.upper(), ISSUER_ALIASES.get(query, query))
+
 
 @dataclass(frozen=True)
 class Classification:
